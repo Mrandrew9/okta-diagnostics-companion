@@ -171,7 +171,7 @@
       const ul=element('ul');for(const step of sig.nextSteps)ul.appendChild(element('li',{text:step}));box.appendChild(ul);
       box.appendChild(element('p',{className:'muted tiny',text:`Evidence (${Math.min(sig.evidence.length,sig.eventCount)} of ${sig.eventCount} event(s)):`}));
       for(const ev of sig.evidence){
-        box.appendChild(element('div',{className:'ev',text:[ev.published,ev.eventType,ev.outcome,ev.actor&&('by '+ev.actor),ev.ip,ev.location,ev.client,ev.eventId&&('event '+ev.eventId)].filter(Boolean).join(' · ')}));
+        box.appendChild(element('div',{className:'ev',text:[ev.published,ev.eventType,ev.outcome,ev.actor&&('by '+ev.actor),ev.ip,ev.location,ev.network,ev.client,ev.eventId&&('event '+ev.eventId)].filter(Boolean).join(' · ')}));
       }
       target.appendChild(box);
     });

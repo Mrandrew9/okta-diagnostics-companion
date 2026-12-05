@@ -61,7 +61,7 @@ The panel turns one user's System Log events into **prioritized leads** for an i
 
 | Signal | Severity | Based on |
 | --- | --- | --- |
-| Possible account takeover sequence | High | A risky, impossible-travel or new-country sign-in, or an accepted MFA-fatigue sequence, followed within 24 hours by MFA removal/reset, password reset, admin privilege grant or impersonation. A new factor enrolment counts only alongside a factor removal, so a routine new device is not flagged. |
+| Possible account takeover sequence | High | A risky, impossible-travel or new-country sign-in, a hijacked session, or an accepted MFA-fatigue sequence, followed within 24 hours by MFA removal/reset, password reset, admin privilege grant, impersonation or API token creation. A new factor enrolment counts only alongside a factor removal, so a routine new device is not flagged. |
 | Denied MFA pushes followed by a successful sign-in | High | 2+ Okta Verify push denials within 10 minutes, then a successful authentication within 10 minutes (`user.mfa.okta_verify.deny_push`; Identity Engine `user.authentication.auth_via_mfa` failures with factor `OKTA_VERIFY_PUSH`) |
 | Repeated MFA push denials | Medium | 3+ push denials within 10 minutes without a following success |
 | User reported suspicious activity | High | `user.account.report_suspicious_activity_by_enduser` |
@@ -73,11 +73,14 @@ The panel turns one user's System Log events into **prioritized leads** for an i
 | Support impersonation | Medium | `user.session.impersonation.grant` / `initiate` |
 | Account locked after failed sign-ins | Medium, High if failures came from 3+ IPs | `user.account.lock` with failed sign-ins in the preceding hour |
 | Okta detected a security threat | Medium | `security.threat.detected` |
+| Okta session used from another device or network (possible session hijacking) | High; Medium for a network (ASN) change alone | Events sharing one `authenticationContext.externalSessionId` where, after the session started, the IP changes together with the device token (`dtHash`) or browser/OS, the country changes, or the session moves to a new network through a proxy. A new IP on the same network is ignored. VPNs can cause the medium case |
+| Okta API token created | Medium | `system.api_token.create`. Tokens keep working after password resets and session clears, so unrecognized ones are a persistence risk |
 
 Thresholds follow widely published detection logic for Okta (for example 2 push denials then a success within 10 minutes for MFA fatigue) and are deliberately conservative.
 
 **Coverage notes** appear when data is missing, so an empty result isn't mistaken for a clean account:
 - Risk and behavior details appear on sign-in events only when sign-on policies evaluate risk or behavior.
+- The session hijacking check needs Okta session IDs on events; the panel says when they are missing.
 - `user.risk.detect` and partner signals require Okta Identity Threat Protection. Okta records the partner event, but the original context lives in the partner console (for example the EDR).
 
 Signals are **leads, not verdicts**. Confirm with the user through a trusted channel and follow your incident response procedure before taking action. The extension never changes the account.
@@ -149,6 +152,9 @@ Tests cover time bounds, filter construction, pagination origin restrictions, de
 - [Okta Event Types](https://developer.okta.com/docs/reference/api/event-types/)
 - [Okta: System Log queries for attempted account takeover](https://support.okta.com/help/s/article/System-Log-queries-for-attempted-account-takeover)
 - [Okta: Behavior Detection System Log events](https://help.okta.com/oie/en-us/content/topics/security/behavior-detection/logs-behavior-detection.htm)
+- [Okta customer detections: suspicious use of an Okta session cookie](https://github.com/okta/customer-detections/blob/master/detections/suspicious_use_of_an_Okta_Session_Cookie.yml)
+- [Datadog: Okta user session hijacking behaviors](https://docs.datadoghq.com/security/default_rules/def-000-53o/), [Elastic: Multiple device token hashes for a single Okta session](https://www.elastic.co/guide/en/security/current/multiple-device-token-hashes-for-single-okta-session.html), [Splunk: Okta suspicious use of a session cookie](https://research.splunk.com/application/71ad47d1-d6bd-4e0a-b35c-020ad9a6959e/)
+- [Elastic: Attempt to create Okta API token](https://www.elastic.co/guide/en/security/current/attempt-to-create-okta-api-token.html)
 - [Okta: Configure a shared signal receiver (ITP)](https://help.okta.com/oie/en-us/content/topics/itp/configure-shared-signal-provider.htm)
 - [Okta Applications API](https://developer.okta.com/docs/api/openapi/okta-management/management/tags/application)
 - [OAuth for Okta API endpoints](https://developer.okta.com/docs/guides/implement-oauth-for-okta/main/)
