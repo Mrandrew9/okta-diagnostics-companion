@@ -165,7 +165,8 @@ test('coverage notes explain missing risk data and missing ITP events', () => {
   assert.equal(r.signals.length, 0);
   assert.equal(r.coverage.signIns, 1);
   assert.equal(r.coverage.signInsWithRiskData, 0);
-  assert.equal(r.coverage.notes.length, 2);
+  assert.equal(r.coverage.notes.length, 3);
+  assert.ok(r.coverage.notes.some((n) => /session hijacking check could not run/.test(n)));
 });
 
 test('signals are sorted by severity and counted; bad input is tolerated', () => {
@@ -190,4 +191,86 @@ test('takeover evidence is not duplicated and the sequence is listed first', () 
   assert.equal(r.signals[0].id, 'possible_account_takeover');
   const evidenceIds = r.signals[0].evidence.map(e => e.eventId);
   assert.equal(new Set(evidenceIds).size, evidenceIds.length);
+});
+
+// ---- Session hijacking and API tokens ----
+const sess = (id) => ({ authenticationContext: { externalSessionId: id } });
+const ctx = (ip, { asn = 7922, asOrg = 'Example ISP', country = 'United States', browser = 'CHROME', os = 'Mac OS X', dt = 'dt-home', proxy = false } = {}) => ({
+  client: { ipAddress: ip, geographicalContext: { city: 'Springfield', country }, userAgent: { browser, os } },
+  securityContext: { asNumber: asn, asOrg, isProxy: proxy },
+  debugContext: { debugData: { dtHash: dt } }
+});
+
+test('session reused from another device and network is a high-severity hijack signal', () => {
+  const r = sec.analyzeSecurity([
+    ev('user.session.start', 0, { ...sess('102abc'), ...ctx('198.51.100.10') }),
+    ev('user.authentication.sso', 5, { ...sess('102abc'), ...ctx('198.51.100.10') }),
+    ev('user.authentication.sso', 30, { ...sess('102abc'), ...ctx('203.0.113.66', { asn: 14061, asOrg: 'Hosting Co', dt: 'dt-attacker', browser: 'FIREFOX', os: 'Linux' }) }),
+    ev('policy.evaluate_sign_on', 31, { ...sess('102abc'), ...ctx('203.0.113.66', { asn: 14061, asOrg: 'Hosting Co', dt: 'dt-attacker', browser: 'FIREFOX', os: 'Linux' }) })
+  ], { userId: UID });
+  const s = r.signals.find((x) => x.id === 'session_hijack');
+  assert.ok(s, ids(r).join(','));
+  assert.equal(s.severity, 'high');
+  assert.match(s.observed, /different device.*different browser or operating system.*different network \(ASN\)/);
+  assert.match(s.observed, /2 event\(s\) in this session came from the new context/);
+  assert.equal(s.evidence[0].ip, '198.51.100.10');
+  assert.match(s.evidence[1].network, /Hosting Co AS14061/);
+});
+
+test('a network change alone (for example a VPN) is medium; a new IP on the same network is ignored', () => {
+  const vpn = sec.analyzeSecurity([
+    ev('user.session.start', 0, { ...sess('s1'), ...ctx('198.51.100.10') }),
+    ev('user.authentication.sso', 20, { ...sess('s1'), ...ctx('192.0.2.44', { asn: 64500, asOrg: 'Corp VPN' }) })
+  ]);
+  assert.equal(vpn.signals.find((x) => x.id === 'session_hijack').severity, 'medium');
+  const dhcp = sec.analyzeSecurity([
+    ev('user.session.start', 0, { ...sess('s2'), ...ctx('198.51.100.10') }),
+    ev('user.authentication.sso', 20, { ...sess('s2'), ...ctx('198.51.100.99') })
+  ]);
+  assert.ok(!ids(dhcp).includes('session_hijack'));
+});
+
+test('a session that changes country, or moves to a proxy on a new network, is high', () => {
+  const abroad = sec.analyzeSecurity([
+    ev('user.session.start', 0, { ...sess('s3'), ...ctx('198.51.100.10') }),
+    ev('user.authentication.sso', 10, { ...sess('s3'), ...ctx('198.51.100.10', { country: 'Elsewhere' }) })
+  ]);
+  assert.equal(abroad.signals.find((x) => x.id === 'session_hijack').severity, 'high');
+  const proxied = sec.analyzeSecurity([
+    ev('user.session.start', 0, { ...sess('s4'), ...ctx('198.51.100.10') }),
+    ev('user.authentication.sso', 10, { ...sess('s4'), ...ctx('192.0.2.5', { asn: 9009, asOrg: 'Anon Proxy', proxy: true }) })
+  ]);
+  assert.equal(proxied.signals.find((x) => x.id === 'session_hijack').severity, 'high');
+  assert.match(proxied.signals.find((x) => x.id === 'session_hijack').observed, /a proxy/);
+});
+
+test('different sessions and unknown session IDs are never compared', () => {
+  const r = sec.analyzeSecurity([
+    ev('user.session.start', 0, { ...sess('home'), ...ctx('198.51.100.10') }),
+    ev('user.session.start', 60, { ...sess('work'), ...ctx('203.0.113.66', { asn: 14061, dt: 'dt-work' }) }),
+    ev('user.authentication.sso', 61, { ...sess('unknown'), ...ctx('192.0.2.1', { country: 'Elsewhere' }) }),
+    ev('user.authentication.sso', 62, { ...sess('unknown'), ...ctx('192.0.2.2', { country: 'Faraway' }) })
+  ]);
+  assert.ok(!ids(r).includes('session_hijack'));
+});
+
+test('API token creation is reported with the token name', () => {
+  const r = sec.analyzeSecurity([
+    ev('system.api_token.create', 0, { target: [{ id: '00Tsynth', type: 'Token', displayName: 'backup-sync' }] }),
+    ev('system.api_token.create', 5, { outcome: { result: 'FAILURE' } })
+  ]);
+  const s = r.signals.find((x) => x.id === 'api_token_created');
+  assert.equal(s.severity, 'medium');
+  assert.match(s.observed, /^1 Okta API token\(s\) were created: backup-sync\./);
+  assert.equal(s.eventCount, 1);
+});
+
+test('a hijacked session followed by an API token is a possible account takeover', () => {
+  const r = sec.analyzeSecurity([
+    ev('user.session.start', 0, { ...sess('s5'), ...ctx('198.51.100.10') }),
+    ev('user.authentication.sso', 30, { ...sess('s5'), ...ctx('203.0.113.66', { asn: 14061, dt: 'dt-attacker' }) }),
+    ev('system.api_token.create', 45, { ...sess('s5'), ...ctx('203.0.113.66', { asn: 14061, dt: 'dt-attacker' }) })
+  ], { userId: UID });
+  assert.equal(r.signals[0].id, 'possible_account_takeover');
+  assert.deepEqual(r.signals[0].evidence.map((e) => e.eventType), ['user.authentication.sso', 'system.api_token.create']);
 });

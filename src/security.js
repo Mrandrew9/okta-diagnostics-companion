@@ -39,7 +39,8 @@
     PROVIDER_EVENT: 'security.events.provider.receive_event',
     THREAT_DETECTED: 'security.threat.detected',
     ACCOUNT_LOCK: 'user.account.lock',
-    PASSWORD_RESET: 'user.account.reset_password'
+    PASSWORD_RESET: 'user.account.reset_password',
+    API_TOKEN_CREATE: 'system.api_token.create'
   });
 
   const FACTOR_REMOVALS = new Set([EVENT.FACTOR_DEACTIVATE, EVENT.FACTOR_RESET_ALL, EVENT.FACTOR_SUSPEND]);
@@ -49,7 +50,7 @@
   // is routine (new phone/laptop), so it only counts alongside a factor removal.
   const ACCOUNT_CHANGES = new Set([
     EVENT.FACTOR_DEACTIVATE, EVENT.FACTOR_RESET_ALL, EVENT.FACTOR_SUSPEND,
-    EVENT.PRIVILEGE_GRANT, EVENT.PASSWORD_RESET, EVENT.IMPERSONATION_GRANT
+    EVENT.PRIVILEGE_GRANT, EVENT.PASSWORD_RESET, EVENT.IMPERSONATION_GRANT, EVENT.API_TOKEN_CREATE
   ]);
   // Location changes strong enough to start a takeover sequence on their own.
   const LOCATION_BEHAVIORS = ['New Country', 'New Geo-Location', 'Velocity'];
@@ -77,6 +78,12 @@
     return [ua.browser, ua.os].filter(v => v && v !== 'UNKNOWN').join(' on ');
   }
 
+  function network(event) {
+    const sc = event?.securityContext || {};
+    const parts = [sc.asOrg || sc.isp, sc.asNumber ? `AS${sc.asNumber}` : '', sc.isProxy === true ? 'proxy' : ''].filter(Boolean);
+    return parts.join(' ');
+  }
+
   function evidence(event) {
     return {
       published: event?.published || '',
@@ -86,6 +93,7 @@
       actor: event?.actor?.alternateId || event?.actor?.displayName || '',
       ip: event?.client?.ipAddress || '',
       location: location(event),
+      network: network(event),
       client: clientLabel(event),
       message: event?.displayMessage || '',
       eventId: event?.uuid || ''
@@ -387,6 +395,97 @@
       threats)];
   }
 
+
+  // ---- session hijacking ------------------------------------------------
+  // One Okta session (authenticationContext.externalSessionId) that later shows a
+  // different device token, client or network than where it started. Modelled on
+  // published Okta detections (Okta customer-detections "suspicious use of an Okta
+  // session cookie", Datadog, Elastic, Splunk). Same-network IP changes are ignored.
+  function sessionIdOf(event) {
+    const id = event?.authenticationContext?.externalSessionId;
+    return id && id !== 'unknown' ? String(id) : '';
+  }
+
+  function contextOf(event) {
+    const ua = event?.client?.userAgent || {};
+    const known = v => (v && v !== 'UNKNOWN' ? String(v) : '');
+    return {
+      ip: event?.client?.ipAddress || '',
+      asn: event?.securityContext?.asNumber ? String(event.securityContext.asNumber) : '',
+      country: event?.client?.geographicalContext?.country || '',
+      client: [known(ua.browser), known(ua.os)].filter(Boolean).join(' on '),
+      device: debugData(event).dtHash ? String(debugData(event).dtHash) : '',
+      proxy: event?.securityContext?.isProxy === true
+    };
+  }
+
+  function contextChanges(base, next) {
+    const differs = key => Boolean(base[key] && next[key] && base[key] !== next[key]);
+    return {
+      ip: differs('ip'), asn: differs('asn'), country: differs('country'),
+      client: differs('client'), device: differs('device'), proxy: next.proxy && !base.proxy
+    };
+  }
+
+  function detectSessionHijack(events, anchors) {
+    const sessions = new Map();
+    for (const e of events) {
+      const id = sessionIdOf(e);
+      if (!id || !e?.client?.ipAddress) continue;
+      if (!sessions.has(id)) sessions.set(id, []);
+      sessions.get(id).push(e);
+    }
+    const signals = [];
+    for (const list of sessions.values()) {
+      if (list.length < 2) continue;
+      const base = contextOf(list[0]);
+      const changed = [];
+      const why = new Set();
+      let high = false;
+      for (const e of list.slice(1)) {
+        const c = contextChanges(base, contextOf(e));
+        const strong = (c.ip && (c.device || c.client)) || c.country || (c.asn && c.proxy);
+        if (!strong && !c.asn) continue;
+        high = high || strong;
+        changed.push(e);
+        if (c.device) why.add('a different device');
+        if (c.client) why.add('a different browser or operating system');
+        if (c.country) why.add('a different country');
+        if (c.asn) why.add('a different network (ASN)');
+        if (c.proxy) why.add('a proxy');
+      }
+      if (!changed.length) continue;
+      anchors.push(changed[0]);
+      const start = list[0];
+      const first = changed[0];
+      const where = ev => [ev.client?.ipAddress, location(ev), network(ev), clientLabel(ev)].filter(Boolean).join(', ');
+      signals.push(makeSignal('session_hijack', high ? SEVERITY.HIGH : SEVERITY.MEDIUM,
+        'Okta session used from another device or network',
+        `A session that started at ${start.published} from ${where(start)} was used at ${first.published} from ${where(first)}: ${[...why].join(', ')}. ${changed.length} event(s) in this session came from the new context.`,
+        'A stolen session cookie lets an attacker act as the user without the password or MFA, for example after adversary-in-the-middle phishing or infostealer malware. A session that moves to another device or network mid-way is the main sign. VPNs and changing mobile networks can cause the same pattern, so confirm before acting.',
+        ['Ask the user, through a trusted channel, whether both locations and devices were theirs (for example a VPN switch or a second laptop).',
+          'Review what the session did after the change: app sign-ins (user.authentication.sso), MFA or password changes, API tokens.',
+          'If not recognized, follow your incident procedure: end the user\'s Okta sessions, reset the password and factors, and review the apps reached in that session.'],
+        [start, ...changed]));
+    }
+    return signals;
+  }
+
+  function detectApiTokens(events) {
+    const created = events.filter(e => e.eventType === EVENT.API_TOKEN_CREATE && result(e) !== 'FAILURE');
+    if (!created.length) return [];
+    const names = [...new Set(created.flatMap(e => (Array.isArray(e.target) ? e.target : [])
+      .filter(t => /token/i.test(String(t?.type || ''))).map(t => t.displayName).filter(Boolean)))];
+    return [makeSignal('api_token_created', SEVERITY.MEDIUM,
+      'Okta API token created',
+      `${created.length} Okta API token(s) were created${names.length ? `: ${names.join(', ')}` : ''}. An API token acts with the creating admin's permissions until it is revoked.`,
+      'API tokens keep working after a password reset or session clear, which makes them a common way for an attacker to keep access. Many are legitimate integrations, so match each one to a known need.',
+      ['Match each token to an approved integration or change request.',
+        'In the Admin Console, check the token under Security > API > Tokens: its name, network restrictions and last use.',
+        'If it is not recognized, revoke it through your incident procedure and review what it was used for in the System Log.'],
+      created)];
+  }
+
   // A suspicious sign-in (or accepted push-fatigue sequence) followed by an
   // account change within 24 hours is the typical shape of an account takeover.
   function detectTakeoverSequence(events, signals, signInAnchors) {
@@ -423,6 +522,9 @@
     if (signIns.length && !withBehavior.length) {
       notes.push('Sign-in events contain no behavior or risk data, so new-location/device and risky sign-in checks could not run. Okta records this only when sign-on policies evaluate risk or behavior.');
     }
+    if (signIns.length && !events.some(sessionIdOf)) {
+      notes.push('Events carry no Okta session ID, so the session hijacking check could not run.');
+    }
     if (!events.some(e => e.eventType === EVENT.RISK_DETECT || e.eventType === EVENT.PROVIDER_EVENT)) {
       notes.push('No Identity Threat Protection risk events were found. If your org does not use ITP, partner signals (for example CrowdStrike) cannot appear here.');
     }
@@ -442,7 +544,9 @@
       ...detectPrivilegeGrant(list),
       ...detectImpersonation(list),
       ...detectLockouts(list),
-      ...detectThreatInsight(list)
+      ...detectThreatInsight(list),
+      ...detectSessionHijack(list, signInAnchors),
+      ...detectApiTokens(list)
     ];
     signals.push(...detectTakeoverSequence(list, signals, signInAnchors));
     // Within a severity, the takeover sequence comes first because it links the other signals.
